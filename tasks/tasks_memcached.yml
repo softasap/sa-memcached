@@ -1,14 +1,86 @@
 ---
-  - name: Memcached | Install package
-    apt: pkg=memcached state=present
-    become: yes
+# tasks file for sa-memcached
+
+  - name: Memcached | Resolve per-family config file
+    ansible.builtin.set_fact:
+      memcached_config_file: "{{ '/etc/memcached.conf' if ansible_os_family == 'Debian' else '/etc/sysconfig/memcached' if ansible_os_family == 'RedHat' else '/etc/conf.d/memcached' }}"
     tags:
       - memcached
 
-  - name: Memcached | Patch settings /etc/memcached.conf
-    lineinfile: dest=/etc/memcached.conf regexp="{{item.regexp}}" line="{{item.line}}"
-    with_items: "{{ memcached_properties |default([]) }}"
-    when: memcached_properties is defined
-    notify: restart memcached
-    become: yes
+  - name: Memcached | Install package (Debian/Ubuntu)
+    ansible.builtin.apt:
+      name: memcached
+      state: present
+    become: true
+    when: ansible_os_family == 'Debian'
+    tags:
+      - memcached
 
+  - name: Memcached | Install package (EL9, AppStream)
+    ansible.builtin.dnf:
+      name: memcached
+      state: present
+    become: true
+    when: ansible_os_family == 'RedHat'
+    tags:
+      - memcached
+
+  - name: Memcached | Install package (Alpine)
+    community.general.apk:
+      name: memcached
+      state: present
+    become: true
+    when: ansible_os_family == 'Alpine'
+    tags:
+      - memcached
+
+  - name: Memcached | Patch settings
+    ansible.builtin.lineinfile:
+      dest: "{{ memcached_config_file }}"
+      regexp: "{{ item.regexp }}"
+      line: "{{ item.line }}"
+    with_items: "{{ memcached_properties | default([]) }}"
+    notify: Memcached | restart memcached
+    become: true
+    tags:
+      - memcached
+
+  - name: Memcached | Check loopback IPv6 availability
+    # /proc/net/if_inet6 lists ALL v6 addresses incl ::1 — facts alone lie
+    # here (link-local fe80 entries make ansible_all_ipv6_addresses non-empty
+    # even when IPv6 is disabled and ::1 is unbindable)
+    ansible.builtin.command: grep -qw ::1 /proc/net/if_inet6
+    changed_when: false
+    failed_when: false
+    register: memcached_v6_loopback
+    when: ansible_os_family == 'RedHat'
+    become: true
+    tags:
+      - memcached
+
+  - name: Memcached | Drop IPv6 bind target on hosts without IPv6 (EL)
+    # EL9 default OPTIONS="-l 127.0.0.1,::1" — on VMs with IPv6 disabled the
+    # ::1 bind fails ("Cannot assign requested address", exit 71) and the
+    # daemon dies; strip ::1 from the bind list when no v6 loopback exists
+    ansible.builtin.lineinfile:
+      dest: /etc/sysconfig/memcached
+      regexp: '^OPTIONS="(.*)::1(.*)"'
+      line: 'OPTIONS="\1\2"'
+      backrefs: true
+    when:
+      - ansible_os_family == 'RedHat'
+      - memcached_v6_loopback.rc is defined
+      - memcached_v6_loopback.rc != 0
+    notify: Memcached | restart memcached
+    become: true
+    tags:
+      - memcached
+
+  - name: Memcached | Ensure service running and enabled
+    ansible.builtin.service:
+      name: memcached
+      state: started
+      enabled: true
+    become: true
+    tags:
+      - memcached

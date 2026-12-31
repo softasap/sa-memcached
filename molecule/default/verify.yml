@@ -1,0 +1,143 @@
+---
+# Verify playbook for the default (libvirt) scenario.
+# memcached acceptance (workability proof — the daemon actually serves data):
+#   - package + config file present
+#   - service active+enabled (systemctl queries; openrc rc-service on alpine)
+#   - TCP listener bound on 11211
+#   - REAL functional check: set/get key round-trip through the daemon
+#   - version report
+- name: Verify memcached installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    memcached_config_file: "{{ '/etc/memcached.conf' if ansible_os_family == 'Debian' else '/etc/sysconfig/memcached' if ansible_os_family == 'RedHat' else '/etc/conf.d/memcached' }}"
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert memcached package present
+      ansible.builtin.assert:
+        that:
+          - "'memcached' in ansible_facts.packages"
+        fail_msg: "memcached package is not installed"
+        success_msg: "memcached package is installed"
+
+    - name: Verify | Stat config file
+      ansible.builtin.stat:
+        path: "{{ memcached_config_file }}"
+      register: memcached_conf
+
+    - name: Verify | Assert config file exists
+      ansible.builtin.assert:
+        that:
+          - memcached_conf.stat.exists
+        fail_msg: "{{ memcached_config_file }} is missing"
+        success_msg: "{{ memcached_config_file }} exists"
+
+    - name: Verify | Assert service is active (systemd)
+      ansible.builtin.command: systemctl is-active memcached
+      changed_when: false
+      register: memcached_service_active
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert service is enabled (systemd)
+      ansible.builtin.command: systemctl is-enabled memcached
+      changed_when: false
+      register: memcached_service_enabled
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert memcached service running and enabled (systemd)
+      ansible.builtin.assert:
+        that:
+          - memcached_service_active.stdout | trim == 'active'
+          - memcached_service_enabled.stdout | trim == 'enabled'
+        fail_msg: "memcached service is not running/enabled"
+        success_msg: "memcached service is running and enabled"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert memcached service status (openrc/alpine)
+      # service_facts crashes on openrc — plain rc-service query instead
+      ansible.builtin.command: rc-service memcached status
+      changed_when: false
+      register: memcached_openrc_status
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Assert memcached service started (openrc/alpine)
+      ansible.builtin.assert:
+        that:
+          - memcached_openrc_status.rc == 0
+        fail_msg: "memcached openrc service is not started"
+        success_msg: "memcached openrc service is started"
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Collect TCP listeners (ss)
+      ansible.builtin.command: ss -tln
+      changed_when: false
+      register: memcached_listeners
+      when: ansible_os_family != 'Alpine'
+
+    - name: Verify | Collect TCP listeners (netstat, alpine busybox)
+      ansible.builtin.command: netstat -tln
+      changed_when: false
+      register: memcached_listeners_netstat
+      when: ansible_os_family == 'Alpine'
+
+    - name: Verify | Assert memcached port 11211/tcp is bound
+      vars:
+        memcached_listener_dump: "{{ memcached_listeners.stdout if ansible_os_family != 'Alpine' else memcached_listeners_netstat.stdout | default('') }}"
+      ansible.builtin.assert:
+        that:
+          - "':11211' in memcached_listener_dump"
+        fail_msg: "no listener bound on 11211/tcp"
+        success_msg: "memcached listener bound on 11211/tcp"
+
+    - name: Verify | Acceptance | Store and retrieve a key through the daemon
+      # the workability proof: the daemon actually serves data. bash /dev/tcp
+      # speaks the ASCII memcached protocol without needing nc (rocky9 base
+      # image has none); alpine uses busybox nc. the response must carry both
+      # the VALUE line and the stored payload
+      ansible.builtin.shell: |
+        if [ -x /bin/busybox ] && command -v nc >/dev/null 2>&1 && [ ! -e /dev/tcp ]; then
+          printf 'set molecule-acc 0 0 5\r\nhello\r\nget molecule-acc\r\nquit\r\n' | nc 127.0.0.1 11211
+        else
+          exec 3<>/dev/tcp/127.0.0.1/11211
+          printf 'set molecule-acc 0 0 5\r\nhello\r\nget molecule-acc\r\nquit\r\n' >&3
+          timeout 3 cat <&3
+          exec 3<&-
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+      register: memcached_setget
+      retries: 3
+      delay: 3
+      until: "'hello' in memcached_setget.stdout"
+
+    - name: Verify | Acceptance | Assert the key round-trips
+      ansible.builtin.assert:
+        that:
+          - "'STORED' in memcached_setget.stdout"
+          - "'VALUE molecule-acc 0 5' in memcached_setget.stdout"
+          - "'hello' in memcached_setget.stdout"
+        fail_msg: "memcached did not serve the stored key"
+        success_msg: "memcached served the stored key (set/get round-trip: STORED + VALUE molecule-acc 0 5 + hello)"
+
+    - name: Verify | Report memcached version
+      ansible.builtin.shell: "memcached -h | head -1"
+      changed_when: false
+      register: memcached_version_out
+
+    - name: Verify | Show memcached version
+      ansible.builtin.debug:
+        msg: "memcached reports {{ memcached_version_out.stdout | trim }} (package {{ ansible_facts.packages['memcached'][0].version | default('n/a') }})"
+
+    # NOTE: privileged checks run with become (set on this play).

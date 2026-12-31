@@ -1,3 +1,6 @@
 ---
 # tasks file for sa-memcached
-  - include: tasks_memcached.yml
+  - name: Memcached | Load platform tasks
+    ansible.builtin.include_tasks: tasks_memcached.yml
+    tags:
+      - memcached
