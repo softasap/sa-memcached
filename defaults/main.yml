@@ -1,17 +1,11 @@
 ---
 # defaults file for sa-memcached
 
+role_dir: "{{ role_path }}"
 
-# EXAMPLE: If I wanted to run Memcached on port 1337, with 4GB of memory, and allow a maximum of 2,000 connections, I would change the config file as follows.
-# Let’s edit the configuration file:
-
-# /etc/memcached.conf
-
-# To the following:
-
-#  memcached_properties:
-#    - {regexp: "^-p .*", line: "-p 1337"}
-#    - {regexp: "^-m .*", line: "-m 4096"}
-#    - {regexp: "^-c .*", line: "-c 2000"}
-
-
+# lineinfile patches applied to the family config file:
+#   Debian/Ubuntu  /etc/memcached.conf     (one option per line: "-p 11211")
+#   EL9            /etc/sysconfig/memcached (env style: PORT="11211")
+#   Alpine         /etc/conf.d/memcached    (env style: MEMCACHED_OPTS="...")
+# see README for examples
+memcached_properties: []

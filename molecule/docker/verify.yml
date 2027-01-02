@@ -1,0 +1,83 @@
+---
+# Verify playbook for the docker scenario (what CI runs).
+# memcached is pure userspace — the GOLD acceptance runs in containers too:
+# package + config + service + TCP listener + REAL set/get round-trip.
+# No kernel interaction involved.
+- name: Verify memcached installation (docker)
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    memcached_config_file: "{{ '/etc/memcached.conf' if ansible_os_family == 'Debian' else '/etc/sysconfig/memcached' if ansible_os_family == 'RedHat' else '/etc/conf.d/memcached' }}"
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert memcached package present
+      ansible.builtin.assert:
+        that:
+          - "'memcached' in ansible_facts.packages"
+        fail_msg: "memcached package is not installed"
+        success_msg: "memcached package is installed"
+
+    - name: Verify | Stat config file
+      ansible.builtin.stat:
+        path: "{{ memcached_config_file }}"
+      register: memcached_conf
+
+    - name: Verify | Assert config file exists
+      ansible.builtin.assert:
+        that:
+          - memcached_conf.stat.exists
+        fail_msg: "{{ memcached_config_file }} is missing"
+        success_msg: "{{ memcached_config_file }} exists"
+
+    - name: Verify | Collect TCP listeners
+      ansible.builtin.command: ss -tln
+      changed_when: false
+      register: memcached_listeners
+
+    - name: Verify | Assert memcached port 11211/tcp is bound
+      ansible.builtin.assert:
+        that:
+          - "':11211' in memcached_listeners.stdout"
+        fail_msg: "no listener bound on 11211/tcp"
+        success_msg: "memcached listener bound on 11211/tcp"
+
+    - name: Verify | Acceptance | Store and retrieve a key through the daemon
+      # bash /dev/tcp speaks the ASCII memcached protocol without needing nc
+      ansible.builtin.shell: |
+        exec 3<>/dev/tcp/127.0.0.1/11211
+        printf 'set molecule-acc 0 0 5\r\nhello\r\nget molecule-acc\r\nquit\r\n' >&3
+        timeout 3 cat <&3
+        exec 3<&-
+      args:
+        executable: /bin/bash
+      changed_when: false
+      register: memcached_setget
+      retries: 3
+      delay: 3
+      until: "'hello' in memcached_setget.stdout"
+
+    - name: Verify | Acceptance | Assert the key round-trips
+      ansible.builtin.assert:
+        that:
+          - "'STORED' in memcached_setget.stdout"
+          - "'VALUE molecule-acc 0 5' in memcached_setget.stdout"
+          - "'hello' in memcached_setget.stdout"
+        fail_msg: "memcached did not serve the stored key"
+        success_msg: "memcached served the stored key (set/get round-trip: STORED + VALUE molecule-acc 0 5 + hello)"
+
+    - name: Verify | Report memcached version
+      ansible.builtin.shell: "memcached -h | head -1"
+      changed_when: false
+      register: memcached_version_out
+
+    - name: Verify | Show memcached version
+      ansible.builtin.debug:
+        msg: "memcached reports {{ memcached_version_out.stdout | trim }} (package {{ ansible_facts.packages['memcached'][0].version | default('n/a') }})"
